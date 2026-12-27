@@ -169,6 +169,7 @@ def prepare_image(image_bytes: bytes) -> tuple[bytes, bool]:
         raise RuntimeError("Не установлена библиотека Pillow. Выполните: python -m pip install -r requirements.txt")
     try:
         with Image.open(io.BytesIO(image_bytes)) as source:
+            source.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
             image = ImageOps.exif_transpose(source).convert("RGB")
             image = upright_selected_ticket(image)
             ticket_mode, grid_left = is_lotto_ticket(image)
@@ -183,19 +184,6 @@ def prepare_image(image_bytes: bytes) -> tuple[bytes, bool]:
                         Image.Resampling.LANCZOS,
                     )
                     image = ImageOps.autocontrast(image.convert("L")).convert("RGB")
-            max_pixels = 20_000_000
-            if image.width * image.height > max_pixels:
-                scale = (max_pixels / (image.width * image.height)) ** 0.5
-                image = image.resize(
-                    (int(image.width * scale), int(image.height * scale)),
-                    Image.Resampling.LANCZOS,
-                )
-            if max(image.size) > 3500:
-                scale = 3500 / max(image.size)
-                image = image.resize(
-                    (int(image.width * scale), int(image.height * scale)),
-                    Image.Resampling.LANCZOS,
-                )
             for _ in range(8):
                 output = io.BytesIO()
                 image.save(output, format="JPEG", quality=90, optimize=True)
@@ -211,7 +199,7 @@ def prepare_image(image_bytes: bytes) -> tuple[bytes, bool]:
         raise ValueError("Не удалось открыть изображение. Поддерживаются JPG, PNG, WEBP и HEIC/HEIF.") from exc
 
 
-def read_ticket_grid(positions, primary, alternate, *verification_layers):
+def read_ticket_grid(positions, primary, alternate, *verification_layers, with_positions=False):
     """Keep visually supported readings compatible with a 90-ball ticket."""
     evidence = {pos: {} for pos in positions}
     config = "--psm 7 -c tessedit_char_whitelist=0123456789"
@@ -253,7 +241,7 @@ def read_ticket_grid(positions, primary, alternate, *verification_layers):
             accepted[pos] = token
             seen.add(value)
             rows[pos[0]] += 1
-    return [accepted[pos] for pos in sorted(accepted)]
+    return accepted if with_positions else [accepted[pos] for pos in sorted(accepted)]
 
 
 def recognize_lotto_cells(image) -> list[str]:
@@ -378,52 +366,69 @@ def recognize_screen_ticket_cards(image) -> list[str]:
             int(left + card_width * 0.966),
             int(top + card_height * 0.968),
         ))
-        cell_width, cell_height = grid.width / 9, grid.height / 6
-        # A small blur averages out moiré from photographing a monitor.
-        blur_radius = max(0.6, min(2.0, min(cell_width, cell_height) * 0.009))
-        source_gray = grid.convert("L")
-        gray = ImageOps.autocontrast(source_gray.filter(ImageFilter.GaussianBlur(blur_radius)))
-        config = "--psm 7 -c tessedit_char_whitelist=0123456789"
-
-        def crop_cell(image, row, column):
-            cell = image.crop((
-                int(column * cell_width + cell_width * 0.07),
-                int(row * cell_height + cell_height * 0.07),
-                int((column + 1) * cell_width - cell_width * 0.07),
-                int((row + 1) * cell_height - cell_height * 0.07),
-            ))
-            return cell.resize(
-                (min(384, cell.width * 4), min(384, cell.height * 4)),
-                Image.Resampling.BICUBIC,
-            )
-
-        radius = max(0.4, min(1.5, min(cell_width, cell_height) * 0.0068))
-        alternate = ImageOps.autocontrast(source_gray.filter(ImageFilter.GaussianBlur(radius)))
-        # Subtract the local background to isolate ink from screen texture and glare.
-        ink = ImageChops.subtract(gray.filter(ImageFilter.GaussianBlur(max(2, cell_width / 15))), gray)
-        binary = ink.point(lambda shade: 0 if shade > 34 else 255)
-        def verify_cell(row, column, layer=binary):
-            cell = crop_cell(layer, row, column)
-            w, h = cell.size
-            center = cell.crop((w // 8, h // 8, w - w // 8, h - h // 8))
-            bounds = ImageOps.invert(center).getbbox()
-            if bounds:
-                center = center.crop(bounds)
-                center.thumbnail((100, 54), Image.Resampling.LANCZOS)
-            return ImageOps.expand(center, border=12, fill=255)
-
-        lighter = ink.point(lambda shade: 0 if shade > 21 else 255)
-        card_values = read_ticket_grid(
-            [(r, c) for r in range(6) for c in range(9)],
-            lambda r, c: crop_cell(gray, r, c),
-            lambda r, c: crop_cell(alternate, r, c),
-            verify_cell,
-            lambda r, c: verify_cell(r, c, lighter),
-        )
+        found = read_screen_grid(grid)
+        if 12 <= len(found) < 30:
+            # Retry missing positions at a different sampling scale. Preserve the
+            # first pass wherever it already read a digit in the original image.
+            width = 1170 if grid.width < 1050 else 780
+            retry = grid.resize((width, round(grid.height * width / grid.width)), Image.Resampling.BICUBIC)
+            extra = read_screen_grid(retry)
+            used = set(map(int, found.values()))
+            for pos, token in extra.items():
+                if pos not in found and int(token) not in used and sum(r == pos[0] for r, c in found) < 5:
+                    found[pos] = token
+                    used.add(int(token))
+        card_values = [found[pos] for pos in sorted(found)]
         # A ticket card has 30 filled cells. Reject unrelated white panels.
         if len(card_values) >= 12:
             values.extend(card_values)
     return values
+
+
+def read_screen_grid(grid):
+    cell_width, cell_height = grid.width / 9, grid.height / 6
+    # A small blur averages out moiré from photographing a monitor.
+    blur_radius = max(0.6, min(2.0, min(cell_width, cell_height) * 0.009))
+    source_gray = grid.convert("L")
+    gray = ImageOps.autocontrast(source_gray.filter(ImageFilter.GaussianBlur(blur_radius)))
+    config = "--psm 7 -c tessedit_char_whitelist=0123456789"
+
+    def crop_cell(image, row, column):
+        cell = image.crop((
+            int(column * cell_width + cell_width * 0.07),
+            int(row * cell_height + cell_height * 0.07),
+            int((column + 1) * cell_width - cell_width * 0.07),
+            int((row + 1) * cell_height - cell_height * 0.07),
+        ))
+        return cell.resize(
+            (min(384, cell.width * 4), min(384, cell.height * 4)),
+            Image.Resampling.BICUBIC,
+        )
+
+    radius = max(0.4, min(1.5, min(cell_width, cell_height) * 0.0068))
+    alternate = ImageOps.autocontrast(source_gray.filter(ImageFilter.GaussianBlur(radius)))
+    # Subtract the local background to isolate ink from screen texture and glare.
+    ink = ImageChops.subtract(gray.filter(ImageFilter.GaussianBlur(max(2, cell_width / 15))), gray)
+    binary = ink.point(lambda shade: 0 if shade > 34 else 255)
+    def verify_cell(row, column, layer=binary):
+        cell = crop_cell(layer, row, column)
+        w, h = cell.size
+        center = cell.crop((w // 8, h // 8, w - w // 8, h - h // 8))
+        bounds = ImageOps.invert(center).getbbox()
+        if bounds:
+            center = center.crop(bounds)
+            center.thumbnail((100, 54), Image.Resampling.LANCZOS)
+        return ImageOps.expand(center, border=12, fill=255)
+
+    lighter = ink.point(lambda shade: 0 if shade > 21 else 255)
+    return read_ticket_grid(
+        [(r, c) for r in range(6) for c in range(9)],
+        lambda r, c: crop_cell(gray, r, c),
+        lambda r, c: crop_cell(alternate, r, c),
+        verify_cell,
+        lambda r, c: verify_cell(r, c, lighter),
+        with_positions=True,
+    )
 
 
 def recognize(image_bytes: bytes, require_ticket: bool = False) -> tuple[str, list[str], bool]:
