@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 try:
-    from PIL import Image, ImageFilter, ImageOps
+    from PIL import Image, ImageChops, ImageFilter, ImageOps
 except ImportError:  # Show a useful error instead of failing at startup.
     Image = None
     ImageFilter = None
@@ -382,10 +382,24 @@ def recognize_screen_ticket_cards(image) -> list[str]:
 
         radius = max(0.4, min(1.5, min(cell_width, cell_height) * 0.0068))
         alternate = ImageOps.autocontrast(source_gray.filter(ImageFilter.GaussianBlur(radius)))
+        # Subtract the local background to isolate ink from screen texture and glare.
+        ink = ImageChops.subtract(gray.filter(ImageFilter.GaussianBlur(max(2, cell_width / 15))), gray)
+        binary = ink.point(lambda shade: 0 if shade > 34 else 255)
+        def verify_cell(row, column):
+            cell = crop_cell(binary, row, column)
+            w, h = cell.size
+            center = cell.crop((w // 8, h // 8, w - w // 8, h - h // 8))
+            bounds = ImageOps.invert(center).getbbox()
+            if bounds:
+                center = center.crop(bounds)
+                center.thumbnail((100, 54), Image.Resampling.LANCZOS)
+            return ImageOps.expand(center, border=12, fill=255)
+
         card_values = read_ticket_grid(
             [(r, c) for r in range(6) for c in range(9)],
             lambda r, c: crop_cell(gray, r, c),
             lambda r, c: crop_cell(alternate, r, c),
+            verify_cell,
         )
         # A ticket card has 30 filled cells. Reject unrelated white panels.
         if len(card_values) >= 12:
