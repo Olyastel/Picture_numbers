@@ -211,18 +211,19 @@ def prepare_image(image_bytes: bytes) -> tuple[bytes, bool]:
         raise ValueError("Не удалось открыть изображение. Поддерживаются JPG, PNG, WEBP и HEIC/HEIF.") from exc
 
 
-def read_ticket_grid(positions, primary, alternate, verify=None):
+def read_ticket_grid(positions, primary, alternate, *verification_layers):
     """Keep visually supported readings compatible with a 90-ball ticket."""
     evidence = {pos: {} for pos in positions}
     config = "--psm 7 -c tessedit_char_whitelist=0123456789"
-    for index, layer in enumerate((primary, alternate, verify)):
+    for index, layer in enumerate((primary, alternate, *verification_layers)):
         if layer is None:
             continue
         pending = positions if index < 2 else [
             pos for pos, readings in evidence.items()
             if len(readings) != 1 or len(next(iter(readings.values()))) < 2
         ]
-        for pos, words in zip(pending, read_cells([layer(*p) for p in pending], config)):
+        page_config = config if index < 3 else "--psm 8 -c tessedit_char_whitelist=0123456789"
+        for pos, words in zip(pending, read_cells([layer(*p) for p in pending], page_config)):
             if len(words) != 1:
                 continue
             score, token = words[0]
@@ -401,8 +402,8 @@ def recognize_screen_ticket_cards(image) -> list[str]:
         # Subtract the local background to isolate ink from screen texture and glare.
         ink = ImageChops.subtract(gray.filter(ImageFilter.GaussianBlur(max(2, cell_width / 15))), gray)
         binary = ink.point(lambda shade: 0 if shade > 34 else 255)
-        def verify_cell(row, column):
-            cell = crop_cell(binary, row, column)
+        def verify_cell(row, column, layer=binary):
+            cell = crop_cell(layer, row, column)
             w, h = cell.size
             center = cell.crop((w // 8, h // 8, w - w // 8, h - h // 8))
             bounds = ImageOps.invert(center).getbbox()
@@ -411,11 +412,13 @@ def recognize_screen_ticket_cards(image) -> list[str]:
                 center.thumbnail((100, 54), Image.Resampling.LANCZOS)
             return ImageOps.expand(center, border=12, fill=255)
 
+        lighter = ink.point(lambda shade: 0 if shade > 21 else 255)
         card_values = read_ticket_grid(
             [(r, c) for r in range(6) for c in range(9)],
             lambda r, c: crop_cell(gray, r, c),
             lambda r, c: crop_cell(alternate, r, c),
             verify_cell,
+            lambda r, c: verify_cell(r, c, lighter),
         )
         # A ticket card has 30 filled cells. Reject unrelated white panels.
         if len(card_values) >= 12:
@@ -465,8 +468,8 @@ def recognize(image_bytes: bytes, require_ticket: bool = False) -> tuple[str, li
     except Exception as exc:
         raise RuntimeError(f"Ошибка локального OCR: {exc}") from exc
 
-    if require_ticket and (len(values) != 30 or len({int(value) for value in values}) != 30):
-        raise ValueError(f"Для одного билета нужно 30 разных чисел. Уверенно прочитано: {len(values)}. Проверьте снимок.")
+    if require_ticket and (len(values) > 30 or len({int(value) for value in values}) != len(values)):
+        raise ValueError("На фото несколько билетов или есть повторяющиеся числа. Выберите одну карточку.")
     recognized_text = ", ".join(values)
     if any(Decimal(value) > 99 for value in values):
         raise ValueError(
@@ -625,6 +628,7 @@ PAGE = r"""<!doctype html>
   byId('m1').addEventListener('input', () => {
     try { localStorage.setItem('arrayCompare.m1', byId('m1').value); } catch (_) {}
   });
+  const incomplete = new Set();
   async function recognizeFile(file) {
     const form = new FormData(); form.append('photo', file); form.append('mode', byId('photoMode').value);
     const response = await fetch('/api/recognize', {method:'POST', body:form});
@@ -645,10 +649,12 @@ PAGE = r"""<!doctype html>
     showMessage('m1OcrMessage', 'Обрабатываю фото массива 1…');
     try {
       const data = await recognizeFile(file);
+      if (data.ticket && data.numbers.length < 30) incomplete.add('m1'); else incomplete.delete('m1');
       byId('m1').value = data.numbers.join(', ');
       try { localStorage.setItem('arrayCompare.m1', byId('m1').value); } catch (_) {}
       showMessage('m1OcrMessage', recognitionMessage(data, '1'));
-      if (byId('m2').value.trim()) await compareArrays();
+      if (incomplete.size) { byId('result').classList.remove('visible'); showMessage('compareMessage', 'Проверьте неполный массив и нажмите «Сравнить массивы».'); }
+      else if (byId('m2').value.trim()) await compareArrays();
       else showMessage('compareMessage', 'Теперь загрузите фото массива 2.');
     } catch (error) { showMessage('m1OcrMessage', error.message, true); }
     finally { input.disabled = false; button.classList.remove('disabled'); button.textContent = 'Сфотографировать или загрузить массив 1'; input.value = ''; }
@@ -661,9 +667,11 @@ PAGE = r"""<!doctype html>
     showMessage('ocrMessage', 'Обрабатываю фото массива 2…');
     try {
       const data = await recognizeFile(file);
+      if (data.ticket && data.numbers.length < 30) incomplete.add('m2'); else incomplete.delete('m2');
       byId('m2').value = data.numbers.join(', ');
       showMessage('ocrMessage', recognitionMessage(data, '2'));
-      if (byId('m1').value.trim()) await compareArrays();
+      if (incomplete.size) { byId('result').classList.remove('visible'); showMessage('compareMessage', 'Проверьте неполный массив и нажмите «Сравнить массивы».'); }
+      else if (byId('m1').value.trim()) await compareArrays();
       else showMessage('compareMessage', 'Введите или распознайте массив 1, чтобы посчитать совпадения.');
     } catch (error) { showMessage('ocrMessage', error.message, true); }
     finally { input.disabled = false; button.classList.remove('disabled'); button.textContent = 'Сфотографировать или загрузить массив 2'; input.value = ''; }
