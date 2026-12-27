@@ -195,14 +195,55 @@ def prepare_image(image_bytes: bytes) -> tuple[bytes, bool]:
         raise ValueError("Не удалось открыть изображение. Поддерживаются JPG, PNG, WEBP и HEIC/HEIF.") from exc
 
 
+def read_ticket_grid(positions, primary, alternate, verify=None):
+    """Keep visually supported readings compatible with a 90-ball ticket."""
+    evidence = {pos: {} for pos in positions}
+    config = "--psm 7 -c tessedit_char_whitelist=0123456789"
+    for index, layer in enumerate((primary, alternate, verify)):
+        if layer is None:
+            continue
+        pending = positions if index < 2 else [
+            pos for pos, readings in evidence.items()
+            if len(readings) != 1 or len(next(iter(readings.values()))) < 2
+        ]
+        for pos, words in zip(pending, read_cells([layer(*p) for p in pending], config)):
+            if len(words) != 1:
+                continue
+            score, token = words[0]
+            if not token.isdigit() or len(token) > 2:
+                continue
+            value = int(token)
+            if score < 50 or not 1 <= value <= 90 or min(value // 10, 8) != pos[1]:
+                continue
+            evidence[pos].setdefault(value, []).append((score, token))
+
+    choices = []
+    for pos, readings in evidence.items():
+        ranked = sorted(((len(votes), max(votes)[0], value, max(votes)[1])
+                         for value, votes in readings.items()), reverse=True)
+        if not ranked:
+            continue
+        votes, score, value, token = ranked[0]
+        if votes == 1 and (score < 75 or len(ranked) > 1):
+            continue
+        choices.append((votes, score, pos, value, token))
+
+    seen = set()
+    rows = Counter()
+    accepted = {}
+    for _, _, pos, value, token in sorted(choices, reverse=True):
+        if value not in seen and rows[pos[0]] < 5:
+            accepted[pos] = token
+            seen.add(value)
+            rows[pos[0]] += 1
+    return [accepted[pos] for pos in sorted(accepted)]
+
+
 def recognize_lotto_cells(image) -> list[str]:
     """Read a Russian Lotto ticket one cell at a time to prevent merged digits."""
     gray = ImageOps.autocontrast(image.convert("L"))
     cell_width, cell_height = gray.width / 9, gray.height / 6
-    values: list[str] = []
-    config = "--psm 7 -c tessedit_char_whitelist=0123456789"
-
-    cells = []
+    cells = {}
     for row in range(6):
         for column in range(9):
             left = int(column * cell_width + cell_width * 0.12)
@@ -216,12 +257,14 @@ def recognize_lotto_cells(image) -> list[str]:
             if dark_pixels < max(8, int(cell.width * cell.height * 0.003)):
                 continue
 
-            cells.append(cell)
-    for words in read_cells(cells, config):
-        digits = "".join(text for _, text in words)
-        if digits.isdigit() and len(digits) <= 2:
-            values.append(digits)
-    return values
+            cells[row, column] = cell
+
+    def alternate(row, column):
+        cell = cells[row, column]
+        return cell.resize((cell.width * 2, cell.height * 2), Image.Resampling.BICUBIC)
+
+    return read_ticket_grid(list(cells), lambda r, c: cells[r, c], alternate,
+                            lambda r, c: cells[r, c].point(lambda x: 255 if x > 155 else 0))
 
 
 def _runs(flags: list[bool], gap: int, min_length: int) -> list[tuple[int, int]]:
@@ -337,26 +380,13 @@ def recognize_screen_ticket_cards(image) -> list[str]:
                 Image.Resampling.BICUBIC,
             )
 
-        recognized_rows = [{} for _ in range(6)]
-        def collect(layer, positions):
-            cells = [crop_cell(layer, row, column) for row, column in positions]
-            for (row, column), words in zip(positions, read_cells(cells, config)):
-                candidates = [(score, token) for score, token in words
-                              if token.isdigit() and len(token) <= 2 and score >= 50]
-                if candidates:
-                    recognized_rows[row][column] = max(candidates)
-
-        collect(gray, [(r, c) for r in range(6) for c in range(9)])
-        missing = [(r, c) for r, found in enumerate(recognized_rows) if len(found) < 5
-                   for c in range(9) if c not in found]
-        if missing:
-            radius = max(0.4, min(1.5, min(cell_width, cell_height) * 0.0068))
-            collect(ImageOps.autocontrast(source_gray.filter(ImageFilter.GaussianBlur(radius))), missing)
-        recognized_rows = [dict(sorted(row.items(), key=lambda item: item[1][0], reverse=True)[:5])
-                           for row in recognized_rows]
-        card_values = [recognized_rows[row][column][1]
-                       for row in range(6)
-                       for column in sorted(recognized_rows[row])]
+        radius = max(0.4, min(1.5, min(cell_width, cell_height) * 0.0068))
+        alternate = ImageOps.autocontrast(source_gray.filter(ImageFilter.GaussianBlur(radius)))
+        card_values = read_ticket_grid(
+            [(r, c) for r in range(6) for c in range(9)],
+            lambda r, c: crop_cell(gray, r, c),
+            lambda r, c: crop_cell(alternate, r, c),
+        )
         # A ticket card has 30 filled cells. Reject unrelated white panels.
         if len(card_values) >= 12:
             values.extend(card_values)
@@ -385,7 +415,7 @@ def recognize(image_bytes: bytes) -> tuple[str, list[str], bool]:
                     )
                     for index in order:
                         recognized_words.extend(NUMBER_PATTERN.findall(str(data["text"][index])))
-                    values = [canonical_number(Decimal(value)) for value in recognized_words]
+                    values = list(dict.fromkeys(str(int(word)) for word in recognized_words if len(word) <= 2))
     except TesseractNotFoundError as exc:
         raise RuntimeError("На сервере не найден Tesseract OCR. Пересоберите приложение через Docker.") from exc
     except (TimeoutError, RuntimeError) as exc:
@@ -566,7 +596,7 @@ PAGE = r"""<!doctype html>
   }
   function recognitionMessage(data, label) {
     const subject = data.ticket ? 'В сетке билета' : `В массиве ${label}`;
-    const ticketNote = data.ticket ? ' Номер билета исключён.' : '';
+    const ticketNote = data.ticket && data.numbers.length < 30 ? ' Билет прочитан частично. Сверьте пропущенные числа с фото.' : '';
     return `${subject} найдено чисел: ${data.numbers.length}.${ticketNote} Проверьте результат и при необходимости исправьте его.`;
   }
   byId('m1Photo').addEventListener('change', async () => {
