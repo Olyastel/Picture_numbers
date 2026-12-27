@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import io
 import json
 import re
+import subprocess
 from collections import Counter
 from decimal import Decimal, InvalidOperation
 from email.parser import BytesParser
@@ -15,9 +17,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 try:
-    from PIL import Image, ImageOps
+    from PIL import Image, ImageFilter, ImageOps
 except ImportError:  # Show a useful error instead of failing at startup.
     Image = None
+    ImageFilter = None
     ImageOps = None
 
 try:
@@ -27,10 +30,37 @@ try:
 except ImportError:
     pass
 
-try:
-    import pytesseract
-except ImportError:
-    pytesseract = None
+class TesseractNotFoundError(RuntimeError):
+    pass
+
+
+def tesseract_data(image, config: str, timeout: int) -> dict[str, list]:
+    """Run the installed OCR executable and return word boxes and confidence."""
+    import shlex
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    try:
+        result = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", "eng", *shlex.split(config), "tsv"],
+            input=buffer.getvalue(), capture_output=True, timeout=timeout, check=True,
+        )
+    except FileNotFoundError as exc:
+        raise TesseractNotFoundError from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Tesseract timeout") from exc
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(exc.stderr.decode("utf-8", errors="replace").strip()) from exc
+    rows = csv.DictReader(io.StringIO(result.stdout.decode("utf-8", errors="replace")), delimiter="\t", quoting=csv.QUOTE_NONE)
+    data: dict[str, list] = {key: [] for key in ("text", "conf", "top", "left")}
+    for row in rows:
+        for key in data:
+            data[key].append(row.get(key) or ("" if key == "text" else "0"))
+    return data
+
+
+def tesseract_text(image, config: str, timeout: int) -> str:
+    return " ".join(tesseract_data(image, config, timeout)["text"])
 
 MAX_NUMBERS = 54
 MAX_UPLOAD_BYTES = 30 * 1024 * 1024
@@ -164,15 +194,164 @@ def recognize_lotto_cells(image) -> list[str]:
             if dark_pixels < max(8, int(cell.width * cell.height * 0.003)):
                 continue
 
-            text = pytesseract.image_to_string(cell, lang="eng", config=config, timeout=5)
+            text = tesseract_text(cell, config, timeout=5)
             digits = "".join(NUMBER_PATTERN.findall(text))
             if 1 <= len(digits) <= 2:
                 values.append(digits)
     return values
 
 
+def _runs(flags: list[bool], gap: int, min_length: int) -> list[tuple[int, int]]:
+    """Return contiguous true intervals, allowing short gaps from screen glare."""
+    indexes = [index for index, active in enumerate(flags) if active]
+    if not indexes:
+        return []
+    intervals: list[tuple[int, int]] = []
+    start = previous = indexes[0]
+    for index in indexes[1:]:
+        if index - previous > gap + 1:
+            if previous - start + 1 >= min_length:
+                intervals.append((start, previous + 1))
+            start = index
+        previous = index
+    if previous - start + 1 >= min_length:
+        intervals.append((start, previous + 1))
+    return intervals
+
+
+def find_screen_ticket_cards(image) -> list[tuple[int, int, int, int]]:
+    """Find full light ticket cards in a phone photo of the online ticket page."""
+    width, height = image.size
+    preview = image.convert("L")
+    preview.thumbnail((400, 400), Image.Resampling.LANCZOS)
+    preview = preview.filter(ImageFilter.GaussianBlur(3))
+    preview_width, preview_height = preview.size
+
+    histogram = preview.histogram()
+    pixel_count = preview_width * preview_height
+    target_count = int(pixel_count * 0.55)
+    accumulated = 0
+    percentile_55 = 0
+    for value, count in enumerate(histogram):
+        accumulated += count
+        if accumulated >= target_count:
+            percentile_55 = value
+            break
+    threshold = max(90, min(225, percentile_55 + 4))
+
+    x_start, x_end = int(preview_width * 0.04), int(preview_width * 0.96)
+    row_support = []
+    for y in range(preview_height):
+        samples = [preview.getpixel((x, y)) >= threshold for x in range(x_start, x_end, 2)]
+        row_support.append(sum(samples) / max(1, len(samples)))
+
+    candidates: list[tuple[int, int, int, int]] = []
+    row_runs = _runs(
+        [support >= 0.33 for support in row_support],
+        gap=max(2, int(preview_height * 0.015)),
+        min_length=max(80, int(preview_height * 0.24)),
+    )
+    for top, bottom in row_runs:
+        card_height = bottom - top
+        column_support = []
+        for x in range(preview_width):
+            samples = [preview.getpixel((x, y)) >= threshold for y in range(top, bottom, 2)]
+            column_support.append(sum(samples) / max(1, len(samples)))
+        column_runs = _runs(
+            [support >= 0.25 for support in column_support],
+            gap=max(2, int(preview_width * 0.01)),
+            min_length=max(120, int(preview_width * 0.45)),
+        )
+        for left, right in column_runs:
+            card_width = right - left
+            ratio = card_width / max(1, card_height)
+            if 0.85 <= ratio <= 1.65:
+                scale_x, scale_y = width / preview_width, height / preview_height
+                candidates.append((
+                    max(0, int(left * scale_x)),
+                    max(0, int(top * scale_y)),
+                    min(width, int(right * scale_x)),
+                    min(height, int(bottom * scale_y)),
+                ))
+    return candidates
+
+
+def recognize_screen_ticket_cards(image) -> list[str]:
+    """Read online ticket cards photographed from a screen, skipping UI labels."""
+    values: list[str] = []
+    for left, top, right, bottom in find_screen_ticket_cards(image):
+        card_width, card_height = right - left, bottom - top
+        grid = image.crop((
+            int(left + card_width * 0.025),
+            int(top + card_height * 0.166),
+            int(left + card_width * 0.966),
+            int(top + card_height * 0.968),
+        ))
+        cell_width, cell_height = grid.width / 9, grid.height / 6
+        # A small blur averages out moiré from photographing a monitor.
+        blur_radius = max(0.6, min(2.0, min(cell_width, cell_height) * 0.009))
+        source_gray = grid.convert("L")
+        gray = ImageOps.autocontrast(source_gray.filter(ImageFilter.GaussianBlur(blur_radius)))
+        config = "--psm 7 -c tessedit_char_whitelist=0123456789"
+        recognized_rows: list[dict[int, tuple[float, str]]] = []
+
+        def read_cell(image, row: int, column: int) -> tuple[float, str] | None:
+            cell = image.crop((
+                int(column * cell_width + cell_width * 0.07),
+                int(row * cell_height + cell_height * 0.07),
+                int((column + 1) * cell_width - cell_width * 0.07),
+                int((row + 1) * cell_height - cell_height * 0.07),
+            ))
+            cell = cell.resize(
+                (cell.width * 4, cell.height * 4),
+                Image.Resampling.BICUBIC,
+            )
+            data = tesseract_data(cell, config, timeout=8)
+            candidates = []
+            for text, confidence in zip(data.get("text", []), data.get("conf", [])):
+                digits = "".join(NUMBER_PATTERN.findall(str(text)))
+                try:
+                    score = float(confidence)
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= len(digits) <= 2 and score >= 50:
+                    candidates.append((score, digits))
+            return max(candidates) if candidates else None
+
+        for row in range(6):
+            row_values: dict[int, tuple[float, str]] = {}
+            for column in range(9):
+                candidate = read_cell(gray, row, column)
+                if candidate:
+                    row_values[column] = candidate
+
+            # Every Russian Lotto row contains five numbers. If screen moiré
+            # hid one, retry only the empty cells with a lighter blur.
+            if len(row_values) < 5:
+                fallback_radius = max(0.4, min(1.5, min(cell_width, cell_height) * 0.0068))
+                fallback_gray = ImageOps.autocontrast(
+                    source_gray.filter(ImageFilter.GaussianBlur(fallback_radius))
+                )
+                for column in range(9):
+                    if column not in row_values:
+                        candidate = read_cell(fallback_gray, row, column)
+                        if candidate:
+                            row_values[column] = candidate
+
+            strongest = sorted(row_values.items(), key=lambda item: item[1][0], reverse=True)[:5]
+            recognized_rows.append(dict(strongest))
+
+        card_values = [recognized_rows[row][column][1]
+                       for row in range(6)
+                       for column in sorted(recognized_rows[row])]
+        # A ticket card has 30 filled cells. Reject unrelated white panels.
+        if len(card_values) >= 12:
+            values.extend(card_values)
+    return values
+
+
 def recognize(image_bytes: bytes) -> tuple[str, list[str], bool]:
-    if Image is None or pytesseract is None:
+    if Image is None:
         raise RuntimeError("Локальный OCR не установлен. Пересоберите приложение через Docker.")
     prepared, ticket_mode = prepare_image(image_bytes)
     try:
@@ -180,25 +359,31 @@ def recognize(image_bytes: bytes) -> tuple[str, list[str], bool]:
             if ticket_mode:
                 values = recognize_lotto_cells(image)
             else:
-                data = pytesseract.image_to_data(
-                    image,
-                    lang="eng",
-                    config="--psm 11 -c tessedit_char_whitelist=0123456789",
-                    output_type=pytesseract.Output.DICT,
-                    timeout=25,
-                )
-                recognized_words: list[str] = []
-                order = sorted(
-                    range(len(data.get("text", []))),
-                    key=lambda index: (int(data["top"][index]), int(data["left"][index])),
-                )
-                for index in order:
-                    recognized_words.extend(NUMBER_PATTERN.findall(str(data["text"][index])))
-                values = [canonical_number(Decimal(value)) for value in recognized_words]
-    except pytesseract.TesseractNotFoundError as exc:
+                values = recognize_screen_ticket_cards(image)
+                if values:
+                    ticket_mode = True
+                else:
+                    data = tesseract_data(image, "--psm 11 -c tessedit_char_whitelist=0123456789", timeout=25)
+                    recognized_words: list[str] = []
+                    order = sorted(
+                        range(len(data.get("text", []))),
+                        key=lambda index: (int(data["top"][index]), int(data["left"][index])),
+                    )
+                    for index in order:
+                        recognized_words.extend(NUMBER_PATTERN.findall(str(data["text"][index])))
+                    values = [canonical_number(Decimal(value)) for value in recognized_words]
+    except TesseractNotFoundError as exc:
         raise RuntimeError("На сервере не найден Tesseract OCR. Пересоберите приложение через Docker.") from exc
     except RuntimeError as exc:
-        raise RuntimeError("Локальный OCR не смог обработать фото. Попробуйте более чёткий снимок.") from exc
+        if "timeout" in str(exc).lower() or "timed out" in str(exc).lower():
+            raise RuntimeError(
+                "Распознавание не уложилось во время на сервере. Это не означает, что фото размыто. "
+                "Обрежьте кадр вокруг билета или чисел и попробуйте ещё раз."
+            ) from exc
+        raise RuntimeError(
+            "Tesseract не смог обработать изображение на сервере. Это техническая ошибка OCR, "
+            "а не оценка резкости снимка. Попробуйте кадрировать фото вокруг билета или чисел."
+        ) from exc
     except Exception as exc:
         raise RuntimeError(f"Ошибка локального OCR: {exc}") from exc
 
@@ -313,7 +498,7 @@ PAGE = r"""<!doctype html>
 
   <section class="card">
     <h2>2. Массив 2</h2>
-    <p class="hint">Нажмите кнопку, чтобы открыть камеру или выбрать фото. Можно загрузить билет с числами в клетках: приложение обрежет логотип и номер билета, а затем распознает числа в сетке. Снимок загрузится автоматически; результат можно поправить вручную.</p>
+    <p class="hint">Нажмите кнопку, чтобы открыть камеру или выбрать фото. Можно загрузить бумажный билет или фото экрана с карточкой: приложение выделит сетку, исключит номер билета и распознает числа по клеткам. Снимок загрузится автоматически; результат можно поправить вручную.</p>
     <div class="row">
       <input id="photo" class="file-input" type="file" accept="image/*,.heic,.heif" capture="environment">
       <label id="cameraButton" class="camera-button" for="photo">Сфотографировать или загрузить массив 2</label>
@@ -498,6 +683,7 @@ class AppHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self.send_json({"error": str(exc)}, 400)
         except RuntimeError as exc:
+            self.log_error("OCR runtime error: %s", exc)
             self.send_json({"error": str(exc)}, 503)
         except Exception as exc:
             self.log_error("Unexpected request error: %s", exc)
