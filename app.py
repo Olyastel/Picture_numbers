@@ -5,15 +5,10 @@ from __future__ import annotations
 
 import argparse
 import csv
-import ctypes
-import ctypes.util
 import io
 import json
-import os
 import re
 import subprocess
-import threading
-from contextlib import contextmanager
 from collections import Counter
 from decimal import Decimal, InvalidOperation
 from email.parser import BytesParser
@@ -39,98 +34,24 @@ class TesseractNotFoundError(RuntimeError):
     pass
 
 
-_ocr_local = threading.local()
-
-
-def _load_tesseract():
-    # Avoid OpenMP oversubscription on small hosting plans.
-    os.environ.setdefault("OMP_THREAD_LIMIT", "1")
-    name = ctypes.util.find_library("tesseract")
-    if not name:
-        return None
-    try:
-        lib = ctypes.CDLL(name)
-    except OSError:
-        return None
-    signatures = {
-        "TessBaseAPICreate": ([], ctypes.c_void_p),
-        "TessBaseAPIDelete": ([ctypes.c_void_p], None),
-        "TessBaseAPIInit3": ([ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p], ctypes.c_int),
-        "TessBaseAPISetVariable": ([ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p], ctypes.c_bool),
-        "TessBaseAPISetPageSegMode": ([ctypes.c_void_p, ctypes.c_int], None),
-        "TessBaseAPISetImage": ([ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int], None),
-        "TessBaseAPIGetTsvText": ([ctypes.c_void_p, ctypes.c_int], ctypes.c_void_p),
-        "TessDeleteText": ([ctypes.c_void_p], None),
-        "TessBaseAPIClear": ([ctypes.c_void_p], None),
-    }
-    for symbol, (args, result) in signatures.items():
-        func = getattr(lib, symbol)
-        func.argtypes, func.restype = args, result
-    return lib
-
-
-_tesseract_lib = _load_tesseract()
-
-
-@contextmanager
-def ocr_session():
-    """Keep one OCR engine per photo instead of starting one per cell."""
-    lib = _tesseract_lib
-    handle = None
-    if lib is not None:
-        handle = lib.TessBaseAPICreate()
-        if not handle or lib.TessBaseAPIInit3(handle, None, b"eng") != 0:
-            if handle:
-                lib.TessBaseAPIDelete(handle)
-            raise RuntimeError("Не удалось загрузить языковые данные Tesseract.")
-        _ocr_local.handle = handle
-    try:
-        yield
-    finally:
-        if handle:
-            del _ocr_local.handle
-            lib.TessBaseAPIDelete(handle)
-
-
 def tesseract_data(image, config: str, timeout: int) -> dict[str, list]:
-    """Return word boxes and confidence using the current OCR engine."""
+    """Run the installed OCR executable and return word boxes and confidence."""
     import shlex
 
-    handle = getattr(_ocr_local, "handle", None)
-    if handle:
-        lib = _tesseract_lib
-        gray = image.convert("L")
-        raw = gray.tobytes()
-        mode = re.search(r"--psm\s+(\d+)", config)
-        lib.TessBaseAPISetPageSegMode(handle, int(mode.group(1)) if mode else 7)
-        lib.TessBaseAPISetVariable(handle, b"tessedit_char_whitelist", b"0123456789")
-        lib.TessBaseAPISetImage(handle, raw, gray.width, gray.height, 1, gray.width)
-        ptr = lib.TessBaseAPIGetTsvText(handle, 0)
-        try:
-            tsv = ctypes.string_at(ptr).decode("utf-8", errors="replace") if ptr else ""
-        finally:
-            if ptr:
-                lib.TessDeleteText(ptr)
-            lib.TessBaseAPIClear(handle)
-        header = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
-        if not tsv.startswith("level\t"):
-            tsv = header + tsv
-    else:
-        buffer = io.BytesIO()
-        image.save(buffer, format="PNG")
-        try:
-            result = subprocess.run(
-                ["tesseract", "stdin", "stdout", "-l", "eng", *shlex.split(config), "tsv"],
-                input=buffer.getvalue(), capture_output=True, timeout=timeout, check=True,
-            )
-        except FileNotFoundError as exc:
-            raise TesseractNotFoundError from exc
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("Tesseract timeout") from exc
-        except subprocess.CalledProcessError as exc:
-            raise RuntimeError(exc.stderr.decode("utf-8", errors="replace").strip()) from exc
-        tsv = result.stdout.decode("utf-8", errors="replace")
-    rows = csv.DictReader(io.StringIO(tsv), delimiter="\t", quoting=csv.QUOTE_NONE)
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    try:
+        result = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", "eng", *shlex.split(config), "tsv"],
+            input=buffer.getvalue(), capture_output=True, timeout=timeout, check=True,
+        )
+    except FileNotFoundError as exc:
+        raise TesseractNotFoundError from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Tesseract timeout") from exc
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(exc.stderr.decode("utf-8", errors="replace").strip()) from exc
+    rows = csv.DictReader(io.StringIO(result.stdout.decode("utf-8", errors="replace")), delimiter="\t", quoting=csv.QUOTE_NONE)
     data: dict[str, list] = {key: [] for key in ("text", "conf", "top", "left")}
     for row in rows:
         for key in data:
@@ -430,11 +351,6 @@ def recognize_screen_ticket_cards(image) -> list[str]:
 
 
 def recognize(image_bytes: bytes) -> tuple[str, list[str], bool]:
-    with ocr_session():
-        return _recognize(image_bytes)
-
-
-def _recognize(image_bytes: bytes) -> tuple[str, list[str], bool]:
     if Image is None:
         raise RuntimeError("Локальный OCR не установлен. Пересоберите приложение через Docker.")
     prepared, ticket_mode = prepare_image(image_bytes)
@@ -455,9 +371,7 @@ def _recognize(image_bytes: bytes) -> tuple[str, list[str], bool]:
                     )
                     for index in order:
                         recognized_words.extend(NUMBER_PATTERN.findall(str(data["text"][index])))
-                    # Long OCR tokens are usually the ticket number or page labels.
-                    # Discard them as a whole; never split them into lottery numbers.
-                    values = [canonical_number(Decimal(value)) for value in recognized_words if len(value) <= 2]
+                    values = [canonical_number(Decimal(value)) for value in recognized_words]
     except TesseractNotFoundError as exc:
         raise RuntimeError("На сервере не найден Tesseract OCR. Пересоберите приложение через Docker.") from exc
     except RuntimeError as exc:
@@ -473,9 +387,12 @@ def _recognize(image_bytes: bytes) -> tuple[str, list[str], bool]:
     except Exception as exc:
         raise RuntimeError(f"Ошибка локального OCR: {exc}") from exc
 
-    # Apply the same rule to every OCR path before returning or counting values.
-    values = [value for value in values if Decimal(value) <= 99]
     recognized_text = ", ".join(values)
+    if any(Decimal(value) > 99 for value in values):
+        raise ValueError(
+            "Распознано число больше 99. Допустимы только однозначные и двузначные числа. "
+            "Проверьте, что на фото нет посторонних чисел, и переснимите массив крупнее."
+        )
     if len(values) > MAX_NUMBERS:
         raise ValueError(f"На фото найдено {len(values)} чисел. Максимум — {MAX_NUMBERS}; проверьте фото.")
     return recognized_text, values, ticket_mode
