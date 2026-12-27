@@ -164,6 +164,30 @@ def upright_selected_ticket(image):
     return image
 
 
+def locate_paper_ticket(image):
+    found, edge = is_lotto_ticket(image)
+    if found:
+        return image, edge
+    # The paper panel and number field are both much lighter than a dark table.
+    preview = image.convert("L")
+    preview.thumbnail((400, 400))
+    mask = preview.filter(ImageFilter.MedianFilter(5)).point(lambda p: 255 if p > 205 else 0)
+    box = mask.getbbox()
+    if box:
+        left, top, right, bottom = box
+        area = (right - left) * (bottom - top)
+        if area > preview.width * preview.height * .08 and mask.histogram()[255] > area * .70:
+            box = tuple(round(v * scale) for v, scale in zip(box, (image.width / preview.width,
+                        image.height / preview.height) * 2))
+            card = image.crop(box)
+            for angle in (0, 90, 180, 270):
+                candidate = card.rotate(angle, expand=True) if angle else card
+                found, edge = is_lotto_ticket(candidate)
+                if found:
+                    return candidate, edge
+    return image, 0
+
+
 def prepare_image(image_bytes: bytes) -> tuple[bytes, bool]:
     if Image is None:
         raise RuntimeError("Не установлена библиотека Pillow. Выполните: python -m pip install -r requirements.txt")
@@ -171,8 +195,10 @@ def prepare_image(image_bytes: bytes) -> tuple[bytes, bool]:
         with Image.open(io.BytesIO(image_bytes)) as source:
             source.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
             image = ImageOps.exif_transpose(source).convert("RGB")
-            image = upright_selected_ticket(image)
-            ticket_mode, grid_left = is_lotto_ticket(image)
+            image, grid_left = locate_paper_ticket(image)
+            ticket_mode = bool(grid_left)
+            if not ticket_mode:
+                image = upright_selected_ticket(image)
             if ticket_mode:
                 image = image.crop((grid_left, 0, image.width, image.height))
                 # The number cells on a shared ticket photo can be small.
@@ -184,17 +210,9 @@ def prepare_image(image_bytes: bytes) -> tuple[bytes, bool]:
                         Image.Resampling.LANCZOS,
                     )
                     image = ImageOps.autocontrast(image.convert("L")).convert("RGB")
-            for _ in range(8):
-                output = io.BytesIO()
-                image.save(output, format="JPEG", quality=90, optimize=True)
-                encoded = output.getvalue()
-                if len(encoded) <= 9 * 1024 * 1024:
-                    return encoded, ticket_mode
-                image = image.resize(
-                    (int(image.width * 0.9), int(image.height * 0.9)),
-                    Image.Resampling.LANCZOS,
-                )
-            raise ValueError("Фото слишком большое. Уменьшите его размер и загрузите снова.")
+            output = io.BytesIO()
+            image.save(output, format="JPEG", quality=90)
+            return output.getvalue(), ticket_mode
     except Exception as exc:
         raise ValueError("Не удалось открыть изображение. Поддерживаются JPG, PNG, WEBP и HEIC/HEIF.") from exc
 
@@ -268,8 +286,15 @@ def recognize_lotto_cells(image) -> list[str]:
         cell = cells[row, column]
         return cell.resize((cell.width * 2, cell.height * 2), Image.Resampling.BICUBIC)
 
+    def isolated(row, column):
+        cell = cells[row, column].point(lambda x: 255 if x > 155 else 0)
+        bounds = ImageOps.invert(cell).getbbox()
+        if bounds:
+            cell = cell.crop(bounds)
+        return ImageOps.expand(cell, border=10, fill=255)
+
     return read_ticket_grid(list(cells), lambda r, c: cells[r, c], alternate,
-                            lambda r, c: cells[r, c].point(lambda x: 255 if x > 155 else 0))
+                            lambda r, c: cells[r, c].point(lambda x: 255 if x > 155 else 0), isolated)
 
 
 def _runs(flags: list[bool], gap: int, min_length: int) -> list[tuple[int, int]]:
@@ -634,8 +659,26 @@ PAGE = r"""<!doctype html>
     try { localStorage.setItem('arrayCompare.m1', byId('m1').value); } catch (_) {}
   });
   const incomplete = new Set();
+  async function prepareUpload(file) {
+    if (file.size < 1024 * 1024 || !/^image\/(jpeg|png|webp)$/i.test(file.type)) return file;
+    const url = URL.createObjectURL(file);
+    try {
+      const img = new Image();
+      img.src = url;
+      await img.decode();
+      const scale = Math.min(1, 2000 / Math.max(img.naturalWidth, img.naturalHeight));
+      if (scale === 1) return file;
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(img.naturalWidth * scale);
+      canvas.height = Math.round(img.naturalHeight * scale);
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+      const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.94));
+      return blob && blob.size < file.size ? new File([blob], 'camera.jpg', {type: blob.type}) : file;
+    } catch { return file; }
+    finally { URL.revokeObjectURL(url); }
+  }
   async function recognizeFile(file) {
-    const form = new FormData(); form.append('photo', file); form.append('mode', byId('photoMode').value);
+    const form = new FormData(); form.append('photo', await prepareUpload(file)); form.append('mode', byId('photoMode').value);
     const response = await fetch('/api/recognize', {method:'POST', body:form});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Не удалось распознать фото.');
