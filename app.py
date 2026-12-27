@@ -455,7 +455,9 @@ def _recognize(image_bytes: bytes) -> tuple[str, list[str], bool]:
                     )
                     for index in order:
                         recognized_words.extend(NUMBER_PATTERN.findall(str(data["text"][index])))
-                    values = [canonical_number(Decimal(value)) for value in recognized_words]
+                    # Long OCR tokens are usually the ticket number or page labels.
+                    # Discard them as a whole; never split them into lottery numbers.
+                    values = [canonical_number(Decimal(value)) for value in recognized_words if len(value) <= 2]
     except TesseractNotFoundError as exc:
         raise RuntimeError("На сервере не найден Tesseract OCR. Пересоберите приложение через Docker.") from exc
     except RuntimeError as exc:
@@ -471,12 +473,9 @@ def _recognize(image_bytes: bytes) -> tuple[str, list[str], bool]:
     except Exception as exc:
         raise RuntimeError(f"Ошибка локального OCR: {exc}") from exc
 
+    # Apply the same rule to every OCR path before returning or counting values.
+    values = [value for value in values if Decimal(value) <= 99]
     recognized_text = ", ".join(values)
-    if any(Decimal(value) > 99 for value in values):
-        raise ValueError(
-            "Распознано число больше 99. Допустимы только однозначные и двузначные числа. "
-            "Проверьте, что на фото нет посторонних чисел, и переснимите массив крупнее."
-        )
     if len(values) > MAX_NUMBERS:
         raise ValueError(f"На фото найдено {len(values)} чисел. Максимум — {MAX_NUMBERS}; проверьте фото.")
     return recognized_text, values, ticket_mode
