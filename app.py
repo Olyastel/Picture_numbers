@@ -149,12 +149,28 @@ def is_lotto_ticket(image) -> tuple[bool, int]:
     return True, crop_left
 
 
+def upright_selected_ticket(image):
+    """Use the selected card's header checkbox to orient screen photos."""
+    preview = image.copy()
+    preview.thumbnail((640, 640), Image.Resampling.LANCZOS)
+    for angle in (0, 90, 180, 270):
+        view = preview.rotate(angle, expand=True) if angle else preview
+        for left, top, right, bottom in find_screen_ticket_cards(view):
+            w, h = right - left, bottom - top
+            header = view.crop((int(right - w * .18), top, right, int(top + h * .16)))
+            red = sum(r > 80 and r > 1.6 * g and r > 1.6 * b for r, g, b in header.getdata())
+            if red > header.width * header.height * .025:
+                return image.rotate(angle, expand=True) if angle else image
+    return image
+
+
 def prepare_image(image_bytes: bytes) -> tuple[bytes, bool]:
     if Image is None:
         raise RuntimeError("Не установлена библиотека Pillow. Выполните: python -m pip install -r requirements.txt")
     try:
         with Image.open(io.BytesIO(image_bytes)) as source:
             image = ImageOps.exif_transpose(source).convert("RGB")
+            image = upright_selected_ticket(image)
             ticket_mode, grid_left = is_lotto_ticket(image)
             if ticket_mode:
                 image = image.crop((grid_left, 0, image.width, image.height))
@@ -407,7 +423,7 @@ def recognize_screen_ticket_cards(image) -> list[str]:
     return values
 
 
-def recognize(image_bytes: bytes) -> tuple[str, list[str], bool]:
+def recognize(image_bytes: bytes, require_ticket: bool = False) -> tuple[str, list[str], bool]:
     if Image is None:
         raise RuntimeError("Локальный OCR не установлен. Пересоберите приложение через Docker.")
     prepared, ticket_mode = prepare_image(image_bytes)
@@ -420,6 +436,8 @@ def recognize(image_bytes: bytes) -> tuple[str, list[str], bool]:
                 if values:
                     ticket_mode = True
                 else:
+                    if require_ticket:
+                        raise ValueError("Не удалось определить сетку билета. Нужна одна целая карточка в кадре.")
                     image.thumbnail((1800, 1800), Image.Resampling.LANCZOS)
                     data = tesseract_data(image, "--psm 11 -c tessedit_char_whitelist=0123456789", timeout=25)
                     recognized_words: list[str] = []
@@ -430,6 +448,8 @@ def recognize(image_bytes: bytes) -> tuple[str, list[str], bool]:
                     for index in order:
                         recognized_words.extend(NUMBER_PATTERN.findall(str(data["text"][index])))
                     values = list(dict.fromkeys(str(int(word)) for word in recognized_words if len(word) <= 2))
+    except ValueError:
+        raise
     except TesseractNotFoundError as exc:
         raise RuntimeError("На сервере не найден Tesseract OCR. Пересоберите приложение через Docker.") from exc
     except (TimeoutError, RuntimeError) as exc:
@@ -445,6 +465,8 @@ def recognize(image_bytes: bytes) -> tuple[str, list[str], bool]:
     except Exception as exc:
         raise RuntimeError(f"Ошибка локального OCR: {exc}") from exc
 
+    if require_ticket and (len(values) != 30 or len({int(value) for value in values}) != 30):
+        raise ValueError(f"Для одного билета нужно 30 разных чисел. Уверенно прочитано: {len(values)}. Проверьте снимок.")
     recognized_text = ", ".join(values)
     if any(Decimal(value) > 99 for value in values):
         raise ValueError(
@@ -542,6 +564,8 @@ PAGE = r"""<!doctype html>
   <h1>Сравнение массивов чисел</h1>
   <p class="intro">Введите исходный массив 1 текстом или с фотографии, затем загрузите фото массива 2.</p>
 
+  <label for="photoMode">Что на фотографии?</label>
+  <select id="photoMode"><option value="ticket">Билет «Русское лото»</option><option value="auto">Обычный список чисел</option></select>
   <section class="card">
     <h2>1. Массив 1</h2>
     <p class="hint">До 54 целых чисел от 0 до 99. Введите их через запятую или распознайте с фотографии; билет «Русское лото» тоже можно загрузить целиком. Массив 1 сохраняется в этом браузере.</p>
@@ -602,7 +626,7 @@ PAGE = r"""<!doctype html>
     try { localStorage.setItem('arrayCompare.m1', byId('m1').value); } catch (_) {}
   });
   async function recognizeFile(file) {
-    const form = new FormData(); form.append('photo', file);
+    const form = new FormData(); form.append('photo', file); form.append('mode', byId('photoMode').value);
     const response = await fetch('/api/recognize', {method:'POST', body:form});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Не удалось распознать фото.');
@@ -720,7 +744,9 @@ class AppHandler(BaseHTTPRequestHandler):
                 image_bytes = photo.get_payload(decode=True) or b""
                 if len(image_bytes) > MAX_UPLOAD_BYTES:
                     raise ValueError("Файл слишком большой. Максимальный размер — 30 МБ.")
-                raw_text, numbers, ticket_mode = recognize(image_bytes)
+                require_ticket = any(part.get_param("name", header="content-disposition") == "mode"
+                                     and part.get_payload(decode=True) == b"ticket" for part in message.iter_parts())
+                raw_text, numbers, ticket_mode = recognize(image_bytes, require_ticket)
                 if not numbers:
                     raise ValueError("На фото не найдены числа от 0 до 99. Снимите числа или билет крупно, резко и без наклона, или введите массив вручную.")
                 self.send_json({"numbers": numbers, "recognized_text": raw_text, "ticket": ticket_mode})
